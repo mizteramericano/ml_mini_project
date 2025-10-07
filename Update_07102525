@@ -1,0 +1,235 @@
+import pandas as pd
+from matplotlib import pyplot as plt
+from sklearn.impute import KNNImputer, SimpleImputer
+from sklearn.metrics import mean_squared_error, mean_absolute_error, r2_score
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import StandardScaler, RobustScaler
+import numpy as np
+from sklearn.ensemble import RandomForestRegressor
+
+# ให้ load file csv จาก kaggle ก่อน แล้วลากมาใส่ในโฟลเดอรืโปรเจคถ้าทำใน pycharm
+file_path = "world_tourism_economy_data.csv"
+df = pd.read_csv(file_path)
+# Load the CSV file into a DataFrame
+
+# ทำการ clean data ด้วยการลบ row นั้นทิ้งไป (ยังไม่แยก target และ features ออกมา)
+# new_df = df.dropna()
+# print("process after")
+# print(new_df.to_string())
+# print("count new row = ",len(new_df)) #1608
+
+# ori = len(df)
+# cleaned = len(new_df)
+# removed = ori-cleaned
+# print("Number of rows removed = ", removed) # 5042
+# print("removed(%) = " , (removed/ori) * 100 ) # เอาออกไปประมาณ 75.81954887218045 %
+
+# -------- แยก target และ features -------- (แยก target และ features ออกมาแล้ว)
+# print("\nTarget (y):")
+#print(y.head())
+# print("ขนาด = " , len(y))
+
+# print("\nFeatures (X):")
+# print(X.head())
+# print("ขนาด = " , len(X))
+#แก้ไปเป็น v.2
+
+#====================================================================================
+# clean target ด้วยการตัด row ว่างออกไป
+new_target = df.dropna(subset=["tourism_receipts"]) #ตั้ง Target
+importantFeatures = ["gdp", "unemployment", "tourism_arrivals", "inflation"] #ข้อมูลสำหรับเทรน
+#X = new_target.drop(columns=["inflation", "country", "country_code", "year"]) # ให้ X = features (ทุก column ยกเว้น target) + เอาตัวที่ไม่จำเป็นออก
+X = new_target[importantFeatures].copy() # copy เพื่อนำไปคำนวณ
+y = new_target["tourism_receipts"]
+
+
+#=====================================================================================
+#v
+#v
+#คำนวณข้อมูล ไม่เก็บข้อมูลดิบ เพื่อง่ายต่อการเทรน
+#===============================================================
+X["gdp_per_arrival"] = new_target["gdp"] / (new_target["tourism_arrivals"] + 1)
+X["inflation_lag1"] = new_target.groupby("country")["inflation"].shift(1)
+X["gdp_growth"] = new_target.groupby("country")["gdp"].pct_change()
+X["arrival_growth"] = new_target.groupby("country")["tourism_arrivals"].pct_change()
+X["unemployment_change"] = new_target.groupby("country")["unemployment"].diff()
+#===============================================================
+
+#เติมค่า missing value = 0
+# X = X.fillna(0)
+
+# แปลงเป็นตัวเลข + จัดการ inf
+X = X.apply(pd.to_numeric, errors='coerce')
+X = X.replace([np.inf, -np.inf], np.nan)
+
+# คอลัมน์ที่เสี่ยง NaN/Inf จาก FE
+fe_cols = ["inflation_lag1", "gdp_growth", "arrival_growth", "unemployment_change"]
+
+# 0.1) แก้ inf ที่เกิดจาก pct_change หารด้วย 0
+for col in ["gdp_growth", "arrival_growth"]:
+    X[col] = X[col].replace([np.inf, -np.inf], np.nan)
+
+# 0.2) เติม NaN ของ FE ที่เกิดจากแถวแรก/ขอบด้วย 0 (deterministic, ไม่ต้องเดาจากเพื่อนบ้าน)
+X["inflation_lag1"]       = X["inflation_lag1"].fillna(0)
+X["gdp_growth"]           = X["gdp_growth"].fillna(0).clip(-5, 5)          # จำกัด growth [-500%, +500%]
+X["arrival_growth"]       = X["arrival_growth"].fillna(0).clip(-5, 5)
+X["unemployment_change"]  = X["unemployment_change"].fillna(0)
+
+
+#print("\nNew target (y):",new_target["inflation"])
+#print(new_target["inflation"].head(100))
+#print("Total missing values in target =", new_target["inflation"].isnull().sum())
+x_train, x_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=42)
+
+# ====== 2) Impute รอบแรกด้วย Median (robust และแน่ใจว่าไม่เหลือ NaN ง่าย ๆ) ======
+med_imputer = SimpleImputer(strategy="median")
+x_train = pd.DataFrame(med_imputer.fit_transform(x_train), columns=X.columns, index=x_train.index)
+x_test  = pd.DataFrame(med_imputer.transform(x_test),     columns=X.columns, index=x_test.index)
+
+
+# print("NaN counts BEFORE impute (train):")
+# print(x_train.isna().sum())
+
+# ==========================
+# 1. Handle Missing Values
+imputer = KNNImputer(n_neighbors=7)
+X_imputed = imputer.fit_transform(X)
+X_imputed = pd.DataFrame(X_imputed, columns=X.columns, index=X.index)
+# ==========================
+
+# หลัง impute ไม่ควรมี NaN (ยกเว้นกรณี KNN หา neighbor ไม่ได้)
+# print("NaN counts AFTER impute (train):")
+# print(x_train.isna().sum())
+
+# ==========================
+# 2. Feature Scaling + Log Transform
+# ลด scale ที่ต่างกันมาก (GDP, arrivals)
+for col in ["gdp", "tourism_arrivals", "gdp_per_arrival"]:
+    x_train[col] = np.log1p(np.clip(x_train[col], a_min=0, a_max=None))
+    x_test[col]  = np.log1p(np.clip(x_test[col],  a_min=0, a_max=None))
+
+# ===== 3) Scale with RobustScaler (fit on train) =====
+scaler = RobustScaler()
+x_train_scaled = scaler.fit_transform(x_train)
+x_test_scaled  = scaler.transform(x_test)
+
+# สุดท้ายกันพลาด: ยืนยันว่าไม่มี NaN
+assert not np.isnan(x_train_scaled).any(), "NaN still in x_train_scaled"
+assert not np.isnan(x_test_scaled).any(),  "NaN still in x_test_scaled"
+
+#print("\n")
+# clean features ด้วยการคำนวณแบบ Median
+#X = new_target.groupby("country")[importantFeatures].transform(lambda x: x.fillna(x.median()))
+#print(X.head(20))
+#print("Total missing values in X =\n", X.isnull().sum()) # ดูว่ามี missing data อยู่ป่าว
+
+
+#model = Lasso(alpha=0.1, random_state=42)
+#model = Ridge(alpha=0.001 , random_state=42)
+# model = LinearRegression() # loss = :  1.5556220549140895e+22
+
+# ---- กำหนดช่วงค่าที่อยากลอง ----
+n_estimators_list = [10, 100, 1000]
+max_depth_list = [10, 100, 1000]
+
+# ---- สร้าง list สำหรับเก็บผลลัพธ์ ----
+results = []
+
+# ---- ลูปทุก combination ----
+# for n in n_estimators_list:
+#     for depth in max_depth_list:
+#         model = RandomForestRegressor(
+#            n_estimators=n,
+#            max_depth=depth,
+#         )
+#         model.fit(x_train, y_train)
+#         y_pred = model.predict(x_test)
+
+#         mse = mean_squared_error(y_test, y_pred)
+#         rmse = np.sqrt(mse)
+#         mae = mean_absolute_error(y_test, y_pred)
+#         mape = np.mean(np.abs((y_test - y_pred) / y_test)) * 100
+#         r2 = r2_score(y_test, y_pred)
+
+#         results.append({
+#             'n_estimators': n,
+#             'max_depth': depth,
+#             'R2': r2,
+#             'MSE': mse,
+# 'RMSE': rmse,
+#             'MAE': mae,
+#             'MAPE(%)': mape
+#         })
+
+#         print(f"✅ n_estimators={n:4}, max_depth={depth:4} | R²={r2:.3f} )
+
+# ---- รวมผลทั้งหมดเป็น DataFrame ----
+# results_df = pd.DataFrame(results)
+
+# ---- แสดงผลเรียงจาก R² สูงสุด ----
+# results_df = results_df.sort_values(by="R2", ascending=False)
+# print("\n=== Summary Results ===")
+# print(results_df)
+
+# pivot = results_df.pivot(index='max_depth', columns='n_estimators', values='R2')
+# plt.figure(figsize=(8,6))
+# plt.title("R² Heatmap (RandomForest)")
+# plt.imshow(pivot, cmap='viridis', origin='lower')
+# plt.xticks(range(len(n_estimators_list)), n_estimators_list)
+# plt.yticks(range(len(max_depth_list)), max_depth_list)
+# plt.xlabel("n_estimators")
+# plt.ylabel("max_depth")
+# plt.colorbar(label="R² Score")
+# plt.show()
+
+
+model = RandomForestRegressor(n_estimators=100, max_depth=100)
+# model = DecisionTreeRegressor(max_depth=15, min_samples_leaf=10, random_state=42)
+# model.fit(x_train, y_train)
+# y_pred = model.predict(x_test)
+
+
+# model.fit(x_train, y_train)
+# y_pred = model.predict(x_test)
+
+model.fit(x_train_scaled, y_train)
+y_pred = model.predict(x_test_scaled)
+
+# ---------- 7) Metrics ----------
+mse = mean_squared_error(y_test, y_pred)
+mae = mean_absolute_error(y_test, y_pred)
+r2  = r2_score(y_test, y_pred)
+print(f"MSE: {mse:,.2f} | MAE: {mae:,.2f} | R²: {r2:.3f}")
+
+
+test_countries = new_target.loc[x_test.index, 'country']
+results_df = pd.DataFrame({
+    'country': test_countries,
+    'actual': y_test,
+    'predicted': y_pred
+})
+
+# แทนที่ loop เดิม
+# country_latest = results_df.groupby('country').last()
+#  country, row in country_latest.iterrows():
+#     print(f"{country}: Actual = {row['actual']:.4f}, Predicted = {row['predicted']:.4f}")
+
+#print(y_pred)
+
+# mse = mean_squared_error(y_test, y_pred)
+# print("loss = : ",mse)
+
+plt.scatter(y_test, y_pred, alpha=0.6, label="Predictions")
+plt.plot([y_test.min(), y_test.max()],
+         [y_test.min(), y_test.max()],
+         'r--', lw=2, label="Perfect prediction line")
+plt.xlabel("Actual tourism_receipts")
+plt.ylabel("Predicted tourism_receipts")
+plt.title("RadomForest")
+plt.legend()
+plt.show()
+
+# print("ก่อน drop:", len(df))
+# print("หลัง drop target:", len(new_target))
+# print("จำนวนที่หายไปเพราะ target ว่าง:", len(df) - len(new_target))
+# print("Shape ของ X หลังทำ FE:", X.shape)
